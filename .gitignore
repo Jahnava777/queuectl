@@ -1,0 +1,40 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Static-analysis caches
+.mypy_cache/
+.ruff_cache/
+
+# QueueCTL runtime files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+queuectl-data/
+logs/
+
+# Editors
+.vscode/
+.idea/
+
+# Operating-system files
+.DS_Store
+Thumbs.db
