@@ -1,4 +1,4 @@
-"""SQLite connection and schema management for QueueCTL."""
+"""SQLite connection, schema management, and migrations for QueueCTL."""
 
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     lifetime_attempts INTEGER NOT NULL DEFAULT 0 CHECK (lifetime_attempts >= 0),
     max_retries INTEGER NOT NULL CHECK (max_retries >= 1),
+    backoff_base INTEGER NOT NULL DEFAULT 2 CHECK (
+        backoff_base BETWEEN 1 AND 60
+    ),
     next_run_at TEXT,
     claimed_by TEXT,
     lease_token TEXT,
@@ -79,12 +82,12 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 
 def utc_now() -> str:
-    """Return the current UTC time as ISO-8601 with a trailing Z."""
+    """Return the current UTC timestamp in ISO-8601 format."""
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def get_database_path() -> Path:
-    """Resolve the database location."""
+    """Return the configured QueueCTL database path."""
     configured_path = os.environ.get("QUEUECTL_DB")
 
     if configured_path:
@@ -104,7 +107,6 @@ def connect(
         path,
         timeout=5.0,
     )
-
     connection.row_factory = sqlite3.Row
 
     connection.execute("PRAGMA foreign_keys = ON")
@@ -114,10 +116,56 @@ def connect(
     return connection
 
 
+def apply_migrations(
+    connection: sqlite3.Connection,
+) -> None:
+    """Upgrade databases created by older QueueCTL versions."""
+    columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(jobs)").fetchall()}
+
+    if "backoff_base" not in columns:
+        config_row = connection.execute(
+            """
+            SELECT value
+            FROM config
+            WHERE key = 'backoff-base'
+            """
+        ).fetchone()
+
+        existing_backoff_base = int(config_row["value"]) if config_row is not None else 2
+
+        connection.execute(
+            """
+            ALTER TABLE jobs
+            ADD COLUMN backoff_base INTEGER
+            NOT NULL DEFAULT 2
+            CHECK (backoff_base BETWEEN 1 AND 60)
+            """
+        )
+
+        connection.execute(
+            """
+            UPDATE jobs
+            SET backoff_base = ?
+            """,
+            (existing_backoff_base,),
+        )
+
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO schema_migrations (
+            version,
+            applied_at
+        )
+        VALUES (1, ?)
+        """,
+        (utc_now(),),
+    )
+
+
 def initialize_database(
     connection: sqlite3.Connection,
 ) -> None:
-    """Create the schema and persisted default configuration."""
+    """Create tables, defaults, and apply schema migrations."""
     now = utc_now()
 
     with connection:
@@ -138,12 +186,14 @@ def initialize_database(
             ),
         )
 
+        apply_migrations(connection)
+
 
 @contextmanager
 def database_session(
     database_path: Path | None = None,
 ) -> Iterator[sqlite3.Connection]:
-    """Yield an initialized connection and always close it."""
+    """Provide an initialized database connection."""
     connection = connect(database_path)
 
     try:

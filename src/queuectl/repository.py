@@ -27,8 +27,15 @@ JOB_STATES = (
 
 
 def timestamp_after(seconds: float) -> str:
-    """Return a UTC timestamp a number of seconds in the future."""
+    """Return a UTC timestamp after at least the requested delay."""
     value = datetime.now(UTC) + timedelta(seconds=seconds)
+
+    # Round upward rather than truncating fractional seconds. This ensures
+    # that a two-second retry delay is never accidentally shorter than two
+    # seconds merely because timestamps are stored at whole-second precision.
+    if value.microsecond:
+        value = (value + timedelta(seconds=1)).replace(microsecond=0)
+
     return value.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
@@ -50,16 +57,29 @@ def enqueue_job(
                     attempts,
                     lifetime_attempts,
                     max_retries,
+                    backoff_base,
                     next_run_at,
                     created_at,
                     updated_at
                 )
-                VALUES (?, ?, 'pending', 0, 0, ?, ?, ?, ?)
+                VALUES (
+                    ?,
+                    ?,
+                    'pending',
+                    0,
+                    0,
+                    ?,
+                    ?,
+                    ?,
+                    ?,
+                    ?
+                )
                 """,
                 (
                     job.job_id,
                     job.command,
                     job.max_retries,
+                    job.backoff_base,
                     now,
                     now,
                     now,
@@ -300,7 +320,7 @@ def claim_next_job(
     worker_id: str,
     lease_seconds: float,
 ) -> ClaimedJob | None:
-    """Atomically claim the oldest eligible pending job."""
+    """Atomically claim the oldest eligible job."""
     now = utc_now()
     lease_token = uuid4().hex
     lease_expires_at = timestamp_after(lease_seconds)
@@ -313,12 +333,16 @@ def claim_next_job(
                 claimed_by = ?,
                 lease_token = ?,
                 lease_expires_at = ?,
+                next_run_at = NULL,
                 started_at = ?,
                 updated_at = ?
             WHERE id = (
                 SELECT id
                 FROM jobs
-                WHERE state = 'pending'
+                WHERE state IN (
+                    'pending',
+                    'failed'
+                )
                   AND (
                       next_run_at IS NULL
                       OR next_run_at <= ?
@@ -333,7 +357,10 @@ def claim_next_job(
                 ORDER BY created_at ASC, id ASC
                 LIMIT 1
             )
-              AND state = 'pending'
+              AND state IN (
+                  'pending',
+                  'failed'
+              )
             RETURNING id, command, lease_token
             """,
             (
@@ -375,7 +402,10 @@ def claim_next_job(
     return ClaimedJob(
         job_id=job_id,
         command=cast(str, row["command"]),
-        lease_token=cast(str, row["lease_token"]),
+        lease_token=cast(
+            str,
+            row["lease_token"],
+        ),
     )
 
 
@@ -525,20 +555,56 @@ def fail_job(
     stdout_text: str,
     stderr_text: str,
 ) -> bool:
-    """Record a failed execution attempt."""
+    """Schedule a retry or move an exhausted job to the DLQ."""
     now = utc_now()
 
     with connection:
+        row = connection.execute(
+            """
+            SELECT
+                attempts,
+                max_retries,
+                backoff_base
+            FROM jobs
+            WHERE id = ?
+              AND state = 'processing'
+              AND lease_token = ?
+            """,
+            (
+                job.job_id,
+                job.lease_token,
+            ),
+        ).fetchone()
+
+        if row is None:
+            return False
+
+        completed_attempts = int(row["attempts"]) + 1
+        max_retries = int(row["max_retries"])
+        backoff_base = int(row["backoff_base"])
+
+        if completed_attempts >= max_retries:
+            next_state = "dead"
+            next_run_at = None
+            event_type = "dead"
+            delay_seconds: int | None = None
+        else:
+            next_state = "failed"
+            delay_seconds = backoff_base**completed_attempts
+            next_run_at = timestamp_after(float(delay_seconds))
+            event_type = "retry_scheduled"
+
         cursor = connection.execute(
             """
             UPDATE jobs
-            SET state = 'failed',
-                attempts = attempts + 1,
-                lifetime_attempts = lifetime_attempts + 1,
+            SET state = ?,
+                attempts = ?,
+                lifetime_attempts =
+                    lifetime_attempts + 1,
                 exit_code = ?,
                 stdout_text = ?,
                 stderr_text = ?,
-                next_run_at = NULL,
+                next_run_at = ?,
                 updated_at = ?,
                 claimed_by = NULL,
                 lease_token = NULL,
@@ -550,37 +616,56 @@ def fail_job(
               AND lease_token = ?
             """,
             (
+                next_state,
+                completed_attempts,
                 exit_code,
                 stdout_text,
                 stderr_text,
+                next_run_at,
                 now,
                 job.job_id,
                 job.lease_token,
             ),
         )
 
-        if cursor.rowcount == 1:
-            connection.execute(
-                """
-                INSERT INTO job_events (
-                    job_id,
-                    event_type,
-                    details_json,
-                    created_at
-                )
-                VALUES (?, 'failed', ?, ?)
-                """,
-                (
-                    job.job_id,
-                    json.dumps(
-                        {"exit_code": exit_code},
-                        separators=(",", ":"),
-                    ),
-                    now,
-                ),
+        if cursor.rowcount != 1:
+            return False
+
+        event_details: dict[str, object] = {
+            "exit_code": exit_code,
+            "attempts": completed_attempts,
+        }
+
+        if delay_seconds is not None:
+            event_details.update(
+                {
+                    "delay_seconds": delay_seconds,
+                    "next_run_at": next_run_at,
+                }
             )
 
-    return cursor.rowcount == 1
+        connection.execute(
+            """
+            INSERT INTO job_events (
+                job_id,
+                event_type,
+                details_json,
+                created_at
+            )
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                job.job_id,
+                event_type,
+                json.dumps(
+                    event_details,
+                    separators=(",", ":"),
+                ),
+                now,
+            ),
+        )
+
+    return True
 
 
 def retry_dead_job(

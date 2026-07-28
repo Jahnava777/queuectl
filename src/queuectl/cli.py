@@ -164,10 +164,15 @@ def run_command(
                 connection,
                 "max-retries",
             )
+            default_backoff_base = get_config_int(
+                connection,
+                "backoff-base",
+            )
 
             job = parse_job(
                 str(args.job),
                 default_max_retries,
+                default_backoff_base,
             )
 
             enqueue_job(connection, job)
