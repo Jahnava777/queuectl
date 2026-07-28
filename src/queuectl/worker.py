@@ -258,17 +258,17 @@ def start_workers(count: int) -> int:
         request_shutdown,
     )
 
-    child_processes: list[mp.Process] = []
+    child_processes = []
 
     try:
         for worker_number in range(1, count):
-            process = context.Process(
+            child_process = context.Process(
                 target=child_worker_entry,
                 args=(stop_signal, worker_number),
                 name=f"queuectl-worker-{worker_number}",
             )
-            process.start()
-            child_processes.append(process)
+            child_process.start()
+            child_processes.append(child_process)
 
         print(f"Started {count} worker(s) in the foreground. Press Ctrl+C to stop.")
 
@@ -280,8 +280,8 @@ def start_workers(count: int) -> int:
     finally:
         stop_signal.set()
 
-        for process in child_processes:
-            process.join()
+        for child_process in child_processes:
+            child_process.join()
 
         signal.signal(
             signal.SIGINT,
