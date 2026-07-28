@@ -19,9 +19,11 @@ from queuectl.repository import (
     get_config_int,
     get_state_counts,
     list_jobs,
+    request_all_workers_stop,
     retry_dead_job,
     set_config_int,
 )
+from queuectl.worker import start_workers
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -43,7 +45,6 @@ def build_parser() -> argparse.ArgumentParser:
         "enqueue",
         help="Add a background job.",
     )
-
     enqueue_parser.add_argument(
         "job",
         help="Job specification as JSON.",
@@ -53,13 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
         "list",
         help="List jobs.",
     )
-
     list_parser.add_argument(
         "--state",
         choices=JOB_STATES,
         help="Filter jobs by state.",
     )
-
     list_parser.add_argument(
         "--json",
         action="store_true",
@@ -75,14 +74,12 @@ def build_parser() -> argparse.ArgumentParser:
         "worker",
         help="Manage worker processes.",
     )
-
     worker_subparsers = worker_parser.add_subparsers(dest="worker_command")
 
     worker_start_parser = worker_subparsers.add_parser(
         "start",
         help="Start workers in the foreground.",
     )
-
     worker_start_parser.add_argument(
         "--count",
         type=int,
@@ -92,14 +89,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     worker_subparsers.add_parser(
         "stop",
-        help="Gracefully stop workers.",
+        help="Gracefully stop active workers.",
     )
 
     dlq_parser = subparsers.add_parser(
         "dlq",
         help="Manage the Dead Letter Queue.",
     )
-
     dlq_subparsers = dlq_parser.add_subparsers(dest="dlq_command")
 
     dlq_subparsers.add_parser(
@@ -111,7 +107,6 @@ def build_parser() -> argparse.ArgumentParser:
         "retry",
         help="Re-enqueue a dead job.",
     )
-
     dlq_retry_parser.add_argument(
         "job_id",
         help="Dead job identifier.",
@@ -121,14 +116,12 @@ def build_parser() -> argparse.ArgumentParser:
         "config",
         help="Manage persisted configuration.",
     )
-
     config_subparsers = config_parser.add_subparsers(dest="config_command")
 
     config_set_parser = config_subparsers.add_parser(
         "set",
         help="Set a configuration value.",
     )
-
     config_set_parser.add_argument(
         "key",
         choices=(
@@ -136,7 +129,6 @@ def build_parser() -> argparse.ArgumentParser:
             "backoff-base",
         ),
     )
-
     config_set_parser.add_argument(
         "value",
         type=int,
@@ -163,6 +155,9 @@ def run_command(
     args: argparse.Namespace,
 ) -> int:
     """Execute a parsed QueueCTL command."""
+    if args.command == "worker" and args.worker_command == "start":
+        return start_workers(int(args.count))
+
     with database_session() as connection:
         if args.command == "enqueue":
             default_max_retries = get_config_int(
@@ -176,7 +171,6 @@ def run_command(
             )
 
             enqueue_job(connection, job)
-
             print(f"Enqueued job {job.job_id}")
             return 0
 
@@ -209,7 +203,12 @@ def run_command(
             active_workers = get_active_worker_count(connection)
 
             print(f"active_workers: {active_workers}")
+            return 0
 
+        if args.command == "worker" and args.worker_command == "stop":
+            stopped = request_all_workers_stop(connection)
+
+            print(f"Stop requested for {stopped} worker(s)")
             return 0
 
         if args.command == "config" and args.config_command == "set":
@@ -246,15 +245,7 @@ def run_command(
             )
 
             print(f"Re-enqueued dead job {args.job_id}")
-
             return 0
-
-        if args.command == "worker":
-            print(
-                "Worker execution will be added in the next milestone.",
-                file=sys.stderr,
-            )
-            return 2
 
     return 2
 
