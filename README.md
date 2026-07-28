@@ -28,7 +28,7 @@ The implementation is developed and tested with Python 3.12.
 Clone the repository and enter the project directory:
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/Jahnava777/queuectl.git
 cd queuectl
 ```
 
