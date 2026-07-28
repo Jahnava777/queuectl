@@ -19,6 +19,15 @@ class NewJob:
     max_retries: int
 
 
+@dataclass(frozen=True, slots=True)
+class ClaimedJob:
+    """A job exclusively leased to one worker."""
+
+    job_id: str
+    command: str
+    lease_token: str
+
+
 class JobView(TypedDict):
     """JSON-safe public representation of a job."""
 

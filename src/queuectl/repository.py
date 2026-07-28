@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from datetime import UTC, datetime, timedelta
+from typing import cast
+from uuid import uuid4
 
 from queuectl.database import utc_now
 from queuectl.exceptions import ConflictError, NotFoundError
-from queuectl.models import JobView, NewJob, job_row_to_view
+from queuectl.models import (
+    ClaimedJob,
+    JobView,
+    NewJob,
+    job_row_to_view,
+)
 
 JOB_STATES = (
     "pending",
@@ -15,6 +24,12 @@ JOB_STATES = (
     "failed",
     "dead",
 )
+
+
+def timestamp_after(seconds: float) -> str:
+    """Return a UTC timestamp a number of seconds in the future."""
+    value = datetime.now(UTC) + timedelta(seconds=seconds)
+    return value.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def enqueue_job(
@@ -39,17 +54,7 @@ def enqueue_job(
                     created_at,
                     updated_at
                 )
-                VALUES (
-                    ?,
-                    ?,
-                    'pending',
-                    0,
-                    0,
-                    ?,
-                    ?,
-                    ?,
-                    ?
-                )
+                VALUES (?, ?, 'pending', 0, 0, ?, ?, ?, ?)
                 """,
                 (
                     job.job_id,
@@ -69,17 +74,9 @@ def enqueue_job(
                     details_json,
                     created_at
                 )
-                VALUES (
-                    ?,
-                    'enqueued',
-                    NULL,
-                    ?
-                )
+                VALUES (?, 'enqueued', NULL, ?)
                 """,
-                (
-                    job.job_id,
-                    now,
-                ),
+                (job.job_id, now),
             )
 
     except sqlite3.IntegrityError as exc:
@@ -152,11 +149,7 @@ def set_config_int(
                 value = excluded.value,
                 updated_at = excluded.updated_at
             """,
-            (
-                key,
-                str(value),
-                utc_now(),
-            ),
+            (key, str(value), utc_now()),
         )
 
 
@@ -198,6 +191,398 @@ def get_active_worker_count(
     return int(row["total"])
 
 
+def register_worker(
+    connection: sqlite3.Connection,
+    worker_id: str,
+    pid: int,
+) -> None:
+    """Register a live worker process."""
+    now = utc_now()
+
+    with connection:
+        connection.execute(
+            """
+            INSERT INTO workers (
+                worker_id,
+                pid,
+                status,
+                stop_requested,
+                started_at,
+                heartbeat_at,
+                stopped_at
+            )
+            VALUES (?, ?, 'running', 0, ?, ?, NULL)
+            """,
+            (worker_id, pid, now, now),
+        )
+
+
+def touch_worker(
+    connection: sqlite3.Connection,
+    worker_id: str,
+) -> None:
+    """Refresh a worker heartbeat."""
+    with connection:
+        connection.execute(
+            """
+            UPDATE workers
+            SET heartbeat_at = ?
+            WHERE worker_id = ?
+              AND status IN ('running', 'stopping')
+            """,
+            (utc_now(), worker_id),
+        )
+
+
+def worker_stop_requested(
+    connection: sqlite3.Connection,
+    worker_id: str,
+) -> bool:
+    """Return whether a worker has been asked to stop."""
+    row = connection.execute(
+        """
+        SELECT stop_requested
+        FROM workers
+        WHERE worker_id = ?
+        """,
+        (worker_id,),
+    ).fetchone()
+
+    if row is None:
+        return True
+
+    return bool(int(row["stop_requested"]))
+
+
+def request_all_workers_stop(
+    connection: sqlite3.Connection,
+) -> int:
+    """Request graceful shutdown of all active workers."""
+    with connection:
+        cursor = connection.execute(
+            """
+            UPDATE workers
+            SET stop_requested = 1,
+                status = 'stopping',
+                heartbeat_at = ?
+            WHERE status IN ('running', 'stopping')
+              AND stop_requested = 0
+            """,
+            (utc_now(),),
+        )
+
+    return cursor.rowcount
+
+
+def mark_worker_stopped(
+    connection: sqlite3.Connection,
+    worker_id: str,
+) -> None:
+    """Mark a worker as stopped."""
+    now = utc_now()
+
+    with connection:
+        connection.execute(
+            """
+            UPDATE workers
+            SET status = 'stopped',
+                stop_requested = 1,
+                heartbeat_at = ?,
+                stopped_at = ?
+            WHERE worker_id = ?
+            """,
+            (now, now, worker_id),
+        )
+
+
+def claim_next_job(
+    connection: sqlite3.Connection,
+    worker_id: str,
+    lease_seconds: float,
+) -> ClaimedJob | None:
+    """Atomically claim the oldest eligible pending job."""
+    now = utc_now()
+    lease_token = uuid4().hex
+    lease_expires_at = timestamp_after(lease_seconds)
+
+    with connection:
+        row = connection.execute(
+            """
+            UPDATE jobs
+            SET state = 'processing',
+                claimed_by = ?,
+                lease_token = ?,
+                lease_expires_at = ?,
+                started_at = ?,
+                updated_at = ?
+            WHERE id = (
+                SELECT id
+                FROM jobs
+                WHERE state = 'pending'
+                  AND (
+                      next_run_at IS NULL
+                      OR next_run_at <= ?
+                  )
+                  AND EXISTS (
+                      SELECT 1
+                      FROM workers
+                      WHERE worker_id = ?
+                        AND status = 'running'
+                        AND stop_requested = 0
+                  )
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1
+            )
+              AND state = 'pending'
+            RETURNING id, command, lease_token
+            """,
+            (
+                worker_id,
+                lease_token,
+                lease_expires_at,
+                now,
+                now,
+                now,
+                worker_id,
+            ),
+        ).fetchone()
+
+        if row is None:
+            return None
+
+        job_id = cast(str, row["id"])
+
+        connection.execute(
+            """
+            INSERT INTO job_events (
+                job_id,
+                event_type,
+                details_json,
+                created_at
+            )
+            VALUES (?, 'claimed', ?, ?)
+            """,
+            (
+                job_id,
+                json.dumps(
+                    {"worker_id": worker_id},
+                    separators=(",", ":"),
+                ),
+                now,
+            ),
+        )
+
+    return ClaimedJob(
+        job_id=job_id,
+        command=cast(str, row["command"]),
+        lease_token=cast(str, row["lease_token"]),
+    )
+
+
+def set_job_process_metadata(
+    connection: sqlite3.Connection,
+    job: ClaimedJob,
+    process_pid: int,
+    process_group_id: int,
+) -> bool:
+    """Persist the process executing a claimed job."""
+    with connection:
+        cursor = connection.execute(
+            """
+            UPDATE jobs
+            SET process_pid = ?,
+                process_group_id = ?,
+                updated_at = ?
+            WHERE id = ?
+              AND state = 'processing'
+              AND lease_token = ?
+            """,
+            (
+                process_pid,
+                process_group_id,
+                utc_now(),
+                job.job_id,
+                job.lease_token,
+            ),
+        )
+
+    return cursor.rowcount == 1
+
+
+def renew_job_lease(
+    connection: sqlite3.Connection,
+    worker_id: str,
+    job: ClaimedJob,
+    lease_seconds: float,
+) -> bool:
+    """Renew a worker heartbeat and its active job lease."""
+    now = utc_now()
+    lease_expires_at = timestamp_after(lease_seconds)
+
+    with connection:
+        connection.execute(
+            """
+            UPDATE workers
+            SET heartbeat_at = ?
+            WHERE worker_id = ?
+              AND status IN ('running', 'stopping')
+            """,
+            (now, worker_id),
+        )
+
+        cursor = connection.execute(
+            """
+            UPDATE jobs
+            SET lease_expires_at = ?,
+                updated_at = ?
+            WHERE id = ?
+              AND state = 'processing'
+              AND claimed_by = ?
+              AND lease_token = ?
+            """,
+            (
+                lease_expires_at,
+                now,
+                job.job_id,
+                worker_id,
+                job.lease_token,
+            ),
+        )
+
+    return cursor.rowcount == 1
+
+
+def complete_job(
+    connection: sqlite3.Connection,
+    job: ClaimedJob,
+    exit_code: int,
+    stdout_text: str,
+    stderr_text: str,
+) -> bool:
+    """Complete a job owned by the supplied lease token."""
+    now = utc_now()
+
+    with connection:
+        cursor = connection.execute(
+            """
+            UPDATE jobs
+            SET state = 'completed',
+                attempts = attempts + 1,
+                lifetime_attempts = lifetime_attempts + 1,
+                exit_code = ?,
+                stdout_text = ?,
+                stderr_text = ?,
+                completed_at = ?,
+                updated_at = ?,
+                claimed_by = NULL,
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                process_pid = NULL,
+                process_group_id = NULL
+            WHERE id = ?
+              AND state = 'processing'
+              AND lease_token = ?
+            """,
+            (
+                exit_code,
+                stdout_text,
+                stderr_text,
+                now,
+                now,
+                job.job_id,
+                job.lease_token,
+            ),
+        )
+
+        if cursor.rowcount == 1:
+            connection.execute(
+                """
+                INSERT INTO job_events (
+                    job_id,
+                    event_type,
+                    details_json,
+                    created_at
+                )
+                VALUES (?, 'completed', ?, ?)
+                """,
+                (
+                    job.job_id,
+                    json.dumps(
+                        {"exit_code": exit_code},
+                        separators=(",", ":"),
+                    ),
+                    now,
+                ),
+            )
+
+    return cursor.rowcount == 1
+
+
+def fail_job(
+    connection: sqlite3.Connection,
+    job: ClaimedJob,
+    exit_code: int,
+    stdout_text: str,
+    stderr_text: str,
+) -> bool:
+    """Record a failed execution attempt."""
+    now = utc_now()
+
+    with connection:
+        cursor = connection.execute(
+            """
+            UPDATE jobs
+            SET state = 'failed',
+                attempts = attempts + 1,
+                lifetime_attempts = lifetime_attempts + 1,
+                exit_code = ?,
+                stdout_text = ?,
+                stderr_text = ?,
+                next_run_at = NULL,
+                updated_at = ?,
+                claimed_by = NULL,
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                process_pid = NULL,
+                process_group_id = NULL
+            WHERE id = ?
+              AND state = 'processing'
+              AND lease_token = ?
+            """,
+            (
+                exit_code,
+                stdout_text,
+                stderr_text,
+                now,
+                job.job_id,
+                job.lease_token,
+            ),
+        )
+
+        if cursor.rowcount == 1:
+            connection.execute(
+                """
+                INSERT INTO job_events (
+                    job_id,
+                    event_type,
+                    details_json,
+                    created_at
+                )
+                VALUES (?, 'failed', ?, ?)
+                """,
+                (
+                    job.job_id,
+                    json.dumps(
+                        {"exit_code": exit_code},
+                        separators=(",", ":"),
+                    ),
+                    now,
+                ),
+            )
+
+    return cursor.rowcount == 1
+
+
 def retry_dead_job(
     connection: sqlite3.Connection,
     job_id: str,
@@ -224,11 +609,7 @@ def retry_dead_job(
             WHERE id = ?
               AND state = 'dead'
             """,
-            (
-                now,
-                now,
-                job_id,
-            ),
+            (now, now, job_id),
         )
 
         if cursor.rowcount != 1:
@@ -242,15 +623,7 @@ def retry_dead_job(
                 details_json,
                 created_at
             )
-            VALUES (
-                ?,
-                'dlq_retried',
-                NULL,
-                ?
-            )
+            VALUES (?, 'dlq_retried', NULL, ?)
             """,
-            (
-                job_id,
-                now,
-            ),
+            (job_id, now),
         )
