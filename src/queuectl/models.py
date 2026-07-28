@@ -17,6 +17,7 @@ class NewJob:
     job_id: str
     command: str
     max_retries: int
+    backoff_base: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,7 @@ class JobView(TypedDict):
 def parse_job(
     raw_job: str,
     default_max_retries: int,
+    default_backoff_base: int,
 ) -> NewJob:
     """Parse and validate a JSON job specification."""
     try:
@@ -82,6 +84,7 @@ def parse_job(
         job_id=job_id.strip(),
         command=command,
         max_retries=max_retries,
+        backoff_base=default_backoff_base,
     )
 
 
