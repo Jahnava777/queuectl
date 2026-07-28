@@ -29,6 +29,17 @@ class ClaimedJob:
     lease_token: str
 
 
+@dataclass(frozen=True, slots=True)
+class RecoveryClaim:
+    """Exclusive ownership of an expired processing job."""
+
+    job_id: str
+    original_worker_id: str | None
+    original_lease_token: str | None
+    recovery_lease_token: str
+    process_group_id: int | None
+
+
 class JobView(TypedDict):
     """JSON-safe public representation of a job."""
 
