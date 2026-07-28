@@ -18,8 +18,11 @@ from queuectl.exceptions import ValidationError
 from queuectl.models import ClaimedJob
 from queuectl.repository import (
     claim_next_job,
+    claim_stale_job_for_recovery,
     complete_job,
     fail_job,
+    finish_stale_job_recovery,
+    mark_stale_workers_stopped,
     mark_worker_stopped,
     register_worker,
     renew_job_lease,
@@ -31,6 +34,8 @@ from queuectl.repository import (
 POLL_INTERVAL_SECONDS = 0.25
 WORKER_HEARTBEAT_INTERVAL_SECONDS = 3.0
 JOB_LEASE_SECONDS = 15.0
+RECOVERY_SCAN_INTERVAL_SECONDS = 1.0
+WORKER_STALE_SECONDS = 20.0
 
 
 class StopSignal(Protocol):
@@ -152,6 +157,62 @@ def execute_claimed_job(
         raise RuntimeError(f"could not persist result for job {job.job_id}")
 
 
+def terminate_stale_process_group(
+    process_group_id: int | None,
+) -> str:
+    """Terminate a command left behind by a crashed worker."""
+    if process_group_id is None:
+        return "no-process-group"
+
+    try:
+        os.killpg(
+            process_group_id,
+            signal.SIGKILL,
+        )
+    except ProcessLookupError:
+        return "already-exited"
+    except PermissionError as exc:
+        raise RuntimeError(
+            f"permission denied while terminating process group {process_group_id}"
+        ) from exc
+
+    return "sigkill-sent"
+
+
+def recover_one_stale_job(
+    recovery_worker_id: str,
+) -> bool:
+    """Recover one job whose processing lease has expired."""
+    with database_session() as connection:
+        mark_stale_workers_stopped(
+            connection,
+            WORKER_STALE_SECONDS,
+        )
+
+        recovery = claim_stale_job_for_recovery(
+            connection,
+            recovery_worker_id,
+            JOB_LEASE_SECONDS,
+        )
+
+    if recovery is None:
+        return False
+
+    termination_result = terminate_stale_process_group(recovery.process_group_id)
+
+    with database_session() as connection:
+        recovered = finish_stale_job_recovery(
+            connection,
+            recovery,
+            termination_result,
+        )
+
+    if not recovered:
+        raise RuntimeError(f"lost recovery ownership for job {recovery.job_id}")
+
+    return True
+
+
 def process_one_available_job(
     worker_id: str,
 ) -> bool:
@@ -185,6 +246,7 @@ def worker_loop(
         )
 
     next_idle_heartbeat = 0.0
+    next_recovery_scan = 0.0
 
     try:
         while not stop_signal.is_set():
@@ -196,6 +258,12 @@ def worker_loop(
                     break
 
             now = time.monotonic()
+
+            if now >= next_recovery_scan:
+                while recover_one_stale_job(worker_id):
+                    pass
+
+                next_recovery_scan = now + RECOVERY_SCAN_INTERVAL_SECONDS
 
             if now >= next_idle_heartbeat:
                 with database_session() as connection:

@@ -38,3 +38,6 @@ logs/
 # Operating-system files
 .DS_Store
 Thumbs.db
+
+# Manual SIGKILL recovery test artifacts
+data/sigkill-test.*/

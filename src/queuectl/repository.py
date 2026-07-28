@@ -14,6 +14,7 @@ from queuectl.models import (
     ClaimedJob,
     JobView,
     NewJob,
+    RecoveryClaim,
     job_row_to_view,
 )
 
@@ -313,6 +314,256 @@ def mark_worker_stopped(
             """,
             (now, now, worker_id),
         )
+
+
+def mark_stale_workers_stopped(
+    connection: sqlite3.Connection,
+    stale_after_seconds: float,
+) -> int:
+    """Mark workers with expired heartbeats as stopped."""
+    now = utc_now()
+    cutoff = (
+        (datetime.now(UTC) - timedelta(seconds=stale_after_seconds))
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+
+    with connection:
+        cursor = connection.execute(
+            """
+            UPDATE workers
+            SET status = 'stopped',
+                stop_requested = 1,
+                heartbeat_at = ?,
+                stopped_at = COALESCE(
+                    stopped_at,
+                    ?
+                )
+            WHERE status IN (
+                'running',
+                'stopping'
+            )
+              AND heartbeat_at <= ?
+            """,
+            (
+                now,
+                now,
+                cutoff,
+            ),
+        )
+
+    return cursor.rowcount
+
+
+def claim_stale_job_for_recovery(
+    connection: sqlite3.Connection,
+    recovery_worker_id: str,
+    recovery_lease_seconds: float,
+) -> RecoveryClaim | None:
+    """Atomically acquire one expired processing job for recovery."""
+    now = utc_now()
+    recovery_lease_token = uuid4().hex
+    recovery_lease_expires_at = timestamp_after(recovery_lease_seconds)
+    recovery_owner = f"recovery:{recovery_worker_id}"
+
+    connection.execute("BEGIN IMMEDIATE")
+
+    try:
+        row = connection.execute(
+            """
+            SELECT
+                id,
+                claimed_by,
+                lease_token,
+                process_group_id
+            FROM jobs
+            WHERE state = 'processing'
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= ?
+            ORDER BY
+                lease_expires_at ASC,
+                created_at ASC,
+                id ASC
+            LIMIT 1
+            """,
+            (now,),
+        ).fetchone()
+
+        if row is None:
+            connection.commit()
+            return None
+
+        job_id = cast(str, row["id"])
+        original_worker_id = cast(
+            str | None,
+            row["claimed_by"],
+        )
+        original_lease_token = cast(
+            str | None,
+            row["lease_token"],
+        )
+        process_group_id = cast(
+            int | None,
+            row["process_group_id"],
+        )
+
+        cursor = connection.execute(
+            """
+            UPDATE jobs
+            SET claimed_by = ?,
+                lease_token = ?,
+                lease_expires_at = ?,
+                updated_at = ?
+            WHERE id = ?
+              AND state = 'processing'
+              AND lease_token IS ?
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= ?
+            """,
+            (
+                recovery_owner,
+                recovery_lease_token,
+                recovery_lease_expires_at,
+                now,
+                job_id,
+                original_lease_token,
+                now,
+            ),
+        )
+
+        if cursor.rowcount != 1:
+            connection.rollback()
+            return None
+
+        connection.execute(
+            """
+            INSERT INTO job_events (
+                job_id,
+                event_type,
+                details_json,
+                created_at
+            )
+            VALUES (
+                ?,
+                'recovery_claimed',
+                ?,
+                ?
+            )
+            """,
+            (
+                job_id,
+                json.dumps(
+                    {
+                        "recovery_worker_id": recovery_worker_id,
+                        "original_worker_id": original_worker_id,
+                        "process_group_id": process_group_id,
+                    },
+                    separators=(",", ":"),
+                ),
+                now,
+            ),
+        )
+
+        connection.commit()
+
+    except BaseException:
+        connection.rollback()
+        raise
+
+    return RecoveryClaim(
+        job_id=job_id,
+        original_worker_id=original_worker_id,
+        original_lease_token=(original_lease_token),
+        recovery_lease_token=(recovery_lease_token),
+        process_group_id=process_group_id,
+    )
+
+
+def finish_stale_job_recovery(
+    connection: sqlite3.Connection,
+    recovery: RecoveryClaim,
+    termination_result: str,
+) -> bool:
+    """Return an exclusively recovered job to pending."""
+    now = utc_now()
+
+    with connection:
+        cursor = connection.execute(
+            """
+            UPDATE jobs
+            SET state = 'pending',
+                next_run_at = ?,
+                claimed_by = NULL,
+                lease_token = NULL,
+                lease_expires_at = NULL,
+                process_pid = NULL,
+                process_group_id = NULL,
+                started_at = NULL,
+                updated_at = ?
+            WHERE id = ?
+              AND state = 'processing'
+              AND lease_token = ?
+            """,
+            (
+                now,
+                now,
+                recovery.job_id,
+                recovery.recovery_lease_token,
+            ),
+        )
+
+        if cursor.rowcount != 1:
+            return False
+
+        connection.execute(
+            """
+            INSERT INTO job_events (
+                job_id,
+                event_type,
+                details_json,
+                created_at
+            )
+            VALUES (
+                ?,
+                'recovered',
+                ?,
+                ?
+            )
+            """,
+            (
+                recovery.job_id,
+                json.dumps(
+                    {
+                        "original_worker_id": recovery.original_worker_id,
+                        "termination_result": termination_result,
+                    },
+                    separators=(",", ":"),
+                ),
+                now,
+            ),
+        )
+
+        if recovery.original_worker_id is not None:
+            connection.execute(
+                """
+                UPDATE workers
+                SET status = 'stopped',
+                    stop_requested = 1,
+                    heartbeat_at = ?,
+                    stopped_at = COALESCE(
+                        stopped_at,
+                        ?
+                    )
+                WHERE worker_id = ?
+                """,
+                (
+                    now,
+                    now,
+                    recovery.original_worker_id,
+                ),
+            )
+
+    return True
 
 
 def claim_next_job(
