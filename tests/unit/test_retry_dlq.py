@@ -99,16 +99,15 @@ def test_failed_job_retries_then_enters_dlq(
 
     # Make the scheduled retry immediately eligible
     # without making the test sleep.
-    with database_session() as connection:
-        with connection:
-            connection.execute(
-                """
+    with database_session() as connection, connection:
+        connection.execute(
+            """
                 UPDATE jobs
                 SET next_run_at = ?
                 WHERE id = 'retry-job'
                 """,
-                (utc_now(),),
-            )
+            (utc_now(),),
+        )
 
     assert process_one_available_job(worker_id)
 
